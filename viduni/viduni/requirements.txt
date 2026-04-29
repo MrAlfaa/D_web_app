@@ -1,0 +1,11 @@
+streamlit
+ultralytics
+torch
+torchvision
+opencv-python
+Pillow
+numpy
+plotly
+flask
+flask-cors
+pymongo
