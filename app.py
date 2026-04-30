@@ -392,6 +392,12 @@ def dementia_prediction_modal():
 # ==============================================================================
 ACTION_MODEL_PATH = os.path.abspath(os.path.join(action_dir, "action_lstm_model.keras"))
 POSE_MODEL_PATH = os.path.abspath(os.path.join(action_dir, "yolov8n-pose.pt"))
+ACTION_INCIDENT_DIR = os.path.abspath(os.path.join(action_dir, "action_incidents"))
+FALLBACK_INCIDENT_LABEL = "Fall-back detected: dementia person"
+FALLBACK_INCIDENT_COOLDOWN_SECONDS = 15.0
+INCIDENT_FRAME_BUFFER_SECONDS = 4.0
+INCIDENT_POST_CAPTURE_SECONDS = 2.0
+INCIDENT_CLIP_FPS = 10.0
 
 @st.cache_resource
 def load_action_models():
@@ -641,6 +647,178 @@ def add_behavior_event(event_log, risk, action, reason, now):
     del event_log[:-10]
 
 
+def ensure_action_incident_dir():
+    os.makedirs(ACTION_INCIDENT_DIR, exist_ok=True)
+    return ACTION_INCIDENT_DIR
+
+
+def make_fallback_incident_id(now):
+    timestamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now))
+    milliseconds = int((now - int(now)) * 1000)
+    return f"fallback_{timestamp}_{milliseconds:03d}"
+
+
+def draw_fallback_incident_label(frame):
+    labeled_frame = frame.copy()
+    cv2.rectangle(labeled_frame, (0, 0), (640, 72), (0, 0, 120), -1)
+    cv2.putText(
+        labeled_frame,
+        FALLBACK_INCIDENT_LABEL,
+        (12, 45),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (255, 255, 255),
+        2,
+    )
+    return labeled_frame
+
+
+def normalize_incident_frames(frame_buffer, fall_frame):
+    frames = []
+    for _, frame in list(frame_buffer):
+        if frame is not None:
+            frames.append(frame.copy())
+    if fall_frame is not None:
+        frames.append(fall_frame.copy())
+    if not frames:
+        raise ValueError("Cannot save a fall-back incident without video frames.")
+    return frames
+
+
+def write_incident_clip(clip_path, frames, fps=INCIDENT_CLIP_FPS):
+    first_frame = frames[0]
+    height, width = first_frame.shape[:2]
+    writer = cv2.VideoWriter(
+        clip_path,
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        fps,
+        (width, height),
+    )
+    if not writer.isOpened():
+        raise RuntimeError(f"Could not create incident video clip: {clip_path}")
+
+    try:
+        for frame in frames:
+            if frame.shape[:2] != (height, width):
+                frame = cv2.resize(frame, (width, height))
+            writer.write(frame)
+    finally:
+        writer.release()
+
+
+def incident_metadata_to_dashboard_row(metadata):
+    return {
+        "Id": metadata["id"],
+        "Time": metadata["display_time"],
+        "Label": metadata["label"],
+        "Action": metadata["detected_action"],
+        "Confidence": f"{float(metadata['confidence']):.2f}",
+        "Reason": metadata["reason"],
+        "SnapshotPath": metadata["snapshot_path"],
+        "ClipPath": metadata["clip_path"],
+        "MetadataPath": metadata["metadata_path"],
+        "_timestamp": metadata["timestamp"],
+    }
+
+
+def save_fallback_incident(
+    frame_buffer,
+    fall_frame,
+    detected_action,
+    confidence,
+    reason,
+    now=None,
+):
+    now = time.time() if now is None else now
+    incident_dir = ensure_action_incident_dir()
+    incident_id = make_fallback_incident_id(now)
+    snapshot_path = os.path.join(incident_dir, f"{incident_id}.jpg")
+    clip_path = os.path.join(incident_dir, f"{incident_id}.mp4")
+    metadata_path = os.path.join(incident_dir, f"{incident_id}.json")
+
+    labeled_fall_frame = draw_fallback_incident_label(fall_frame)
+    if not cv2.imwrite(snapshot_path, labeled_fall_frame):
+        raise RuntimeError(f"Could not save incident snapshot: {snapshot_path}")
+
+    frames = normalize_incident_frames(frame_buffer, labeled_fall_frame)
+    write_incident_clip(clip_path, frames)
+
+    metadata = {
+        "id": incident_id,
+        "timestamp": now,
+        "display_time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+        "label": FALLBACK_INCIDENT_LABEL,
+        "detected_action": detected_action,
+        "confidence": float(confidence),
+        "reason": reason or "Fall Down action detected.",
+        "snapshot_path": snapshot_path,
+        "clip_path": clip_path,
+        "metadata_path": metadata_path,
+    }
+    with open(metadata_path, "w", encoding="utf-8") as metadata_file:
+        json.dump(metadata, metadata_file, indent=2)
+
+    return incident_metadata_to_dashboard_row(metadata)
+
+
+def load_recent_fallback_incidents(limit=5):
+    if not os.path.isdir(ACTION_INCIDENT_DIR):
+        return []
+
+    incidents = []
+    for filename in os.listdir(ACTION_INCIDENT_DIR):
+        if not filename.endswith(".json"):
+            continue
+        metadata_path = os.path.join(ACTION_INCIDENT_DIR, filename)
+        try:
+            with open(metadata_path, "r", encoding="utf-8") as metadata_file:
+                metadata = json.load(metadata_file)
+            metadata["metadata_path"] = metadata_path
+            incidents.append(incident_metadata_to_dashboard_row(metadata))
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            continue
+
+    incidents.sort(key=lambda item: item["_timestamp"], reverse=True)
+    return incidents[:limit]
+
+
+def render_recent_fallback_incidents(limit=3):
+    incidents = load_recent_fallback_incidents(limit=limit)
+
+    st.subheader("Recent Fall-Back Incidents")
+    if not incidents:
+        st.caption("No fall-back incidents captured yet.")
+        return
+
+    for incident in incidents:
+        st.markdown(f"**{incident['Label']}**")
+        preview_col, detail_col = st.columns([1, 2])
+        snapshot_path = incident["SnapshotPath"]
+        clip_path = incident["ClipPath"]
+
+        if os.path.exists(snapshot_path):
+            preview_col.image(snapshot_path, caption=incident["Time"], use_column_width=True)
+        else:
+            preview_col.warning("Snapshot file is missing.")
+
+        detail_col.write(f"Action: {incident['Action']}")
+        detail_col.write(f"Confidence: {incident['Confidence']}")
+        detail_col.write(f"Reason: {incident['Reason']}")
+
+        if os.path.exists(clip_path):
+            detail_col.video(clip_path)
+            with open(clip_path, "rb") as clip_file:
+                detail_col.download_button(
+                    "Download evidence clip",
+                    data=clip_file,
+                    file_name=f"{incident['Id']}.mp4",
+                    mime="video/mp4",
+                    key=f"download_{incident['Id']}",
+                )
+        else:
+            detail_col.warning("Evidence clip file is missing.")
+
+
 # ==============================================================================
 # ROUTING & UI RENDER
 # ==============================================================================
@@ -672,6 +850,7 @@ elif app_mode == "Dashboard (Home)":
         **Select a tool from the sidebar to begin.**
     """)
     st.image("https://www.alzheimers.org.uk/sites/default/files/styles/landscape_16_9_1920x1080/public/2020-03/Brain%20graphic%20blue%20background.jpg", width=600)
+    render_recent_fallback_incidents(limit=3)
 
 elif app_mode == ACTION_TAB_LABEL:
     st.title("🏃 Action Recognition (Pose)")
@@ -689,6 +868,8 @@ elif app_mode == ACTION_TAB_LABEL:
 
     if "action_event_log" not in st.session_state:
         st.session_state.action_event_log = []
+    if "last_fallback_incident_time" not in st.session_state:
+        st.session_state.last_fallback_incident_time = 0.0
     
     col_ctrl1, col_ctrl2, col_ctrl3, _ = st.columns([1, 1, 2, 3])
     start_btn = col_ctrl1.button("▶ Start", key="action_start")
@@ -735,6 +916,10 @@ elif app_mode == ACTION_TAB_LABEL:
         last_pose_time = None
         SEQUENCE_LENGTH = 30
         THRESHOLD = 0.6
+        incident_frame_buffer = deque(
+            maxlen=max(1, int(INCIDENT_FRAME_BUFFER_SECONDS * INCIDENT_CLIP_FPS))
+        )
+        pending_fallback_incident = None
         
         cap = cv2.VideoCapture(0)
         if not cap.isOpened():
@@ -831,6 +1016,19 @@ elif app_mode == ACTION_TAB_LABEL:
                         risk_color,
                         2,
                     )
+                    if current_action != "Unknown":
+                        cv2.putText(
+                            annotated_frame,
+                            f"{current_action} ({current_confidence:.2f})",
+                            (10, 115),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.8,
+                            (0, 255, 0),
+                            2,
+                        )
+                    if current_action == "Fall Down":
+                        annotated_frame = draw_fallback_incident_label(annotated_frame)
+
                     current_action_metric.metric(
                         "Current action",
                         current_action,
@@ -858,6 +1056,67 @@ elif app_mode == ACTION_TAB_LABEL:
                         f"Exit-zone time: {behavior['exit_zone_time']:.0f}s"
                     )
 
+                    incident_frame_buffer.append((now, annotated_frame.copy()))
+                    fall_detected = (
+                        current_action == "Fall Down"
+                        and current_confidence >= THRESHOLD
+                    )
+                    cooldown_elapsed = (
+                        now - st.session_state.last_fallback_incident_time
+                        >= FALLBACK_INCIDENT_COOLDOWN_SECONDS
+                    )
+                    if (
+                        fall_detected
+                        and cooldown_elapsed
+                        and pending_fallback_incident is None
+                    ):
+                        pending_fallback_incident = {
+                            "triggered_at": now,
+                            "fall_frame": annotated_frame.copy(),
+                            "detected_action": current_action,
+                            "confidence": current_confidence,
+                            "reason": behavior["reason"],
+                            "frames": list(incident_frame_buffer),
+                        }
+
+                    if pending_fallback_incident is not None:
+                        if now > pending_fallback_incident["triggered_at"]:
+                            pending_fallback_incident["frames"].append(
+                                (now, annotated_frame.copy())
+                            )
+
+                        if (
+                            now - pending_fallback_incident["triggered_at"]
+                            >= INCIDENT_POST_CAPTURE_SECONDS
+                        ):
+                            try:
+                                saved_incident = save_fallback_incident(
+                                    pending_fallback_incident["frames"],
+                                    pending_fallback_incident["fall_frame"],
+                                    pending_fallback_incident["detected_action"],
+                                    pending_fallback_incident["confidence"],
+                                    pending_fallback_incident["reason"],
+                                    pending_fallback_incident["triggered_at"],
+                                )
+                                st.session_state.last_fallback_incident_time = now
+                                st.session_state.action_event_log.append(
+                                    {
+                                        "_timestamp": now,
+                                        "Time": time.strftime("%H:%M:%S"),
+                                        "Risk": "High",
+                                        "Action": saved_incident["Action"],
+                                        "Reason": f"{saved_incident['Label']} saved to dashboard.",
+                                    }
+                                )
+                                del st.session_state.action_event_log[:-10]
+                            except Exception as incident_error:
+                                st.warning(
+                                    f"Fall-back incident capture failed: {incident_error}"
+                                )
+                                st.session_state.last_fallback_incident_time = now
+                            finally:
+                                pending_fallback_incident = None
+
                     event_rows = [
                         {key: value for key, value in row.items() if key != "_timestamp"}
                         for row in reversed(st.session_state.action_event_log)
@@ -870,6 +1129,18 @@ elif app_mode == ACTION_TAB_LABEL:
                     st_frame.image(cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB))
                     time.sleep(0.01)
             finally:
+                if pending_fallback_incident is not None:
+                    try:
+                        save_fallback_incident(
+                            pending_fallback_incident["frames"],
+                            pending_fallback_incident["fall_frame"],
+                            pending_fallback_incident["detected_action"],
+                            pending_fallback_incident["confidence"],
+                            pending_fallback_incident["reason"],
+                            pending_fallback_incident["triggered_at"],
+                        )
+                    except Exception as incident_error:
+                        st.warning(f"Fall-back incident capture failed: {incident_error}")
                 cap.release()
     elif st.session_state.action_event_log:
         event_rows = [

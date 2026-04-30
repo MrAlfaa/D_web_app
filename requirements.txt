@@ -33,7 +33,7 @@ contourpy
 cryptography
 cycler
 deepface
-dlib
+dlib-bin
 dnspython
 easydict
 face-recognition
@@ -122,6 +122,7 @@ six
 smmap
 sounddevice
 soupsieve
+setuptools<82
 streamlit
 streamlit-webrtc
 stringzilla
@@ -148,4 +149,5 @@ wcwidth
 wrapt
 zope.interface
 resemblyzer
+webrtcvad-wheels
 pyttsx3

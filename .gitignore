@@ -42,6 +42,7 @@ viduni/viduni/__pycache__/
 viduni/viduni/__pycache__/cognicheck_ui.cpython-310.pyc
 
 # Local media and temporary files
+dementia_action/dementia_action/action_incidents/
 *.wav
 *.mp3
 *.mp4
